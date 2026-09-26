@@ -1,0 +1,24 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Ignore environment variable files
+.env
+
+# Supporting/test documents
+supporting documents/
+
+# SQLite session database
+*.db
+
+# Pytest cache
+.pytest_cache/
+
+
