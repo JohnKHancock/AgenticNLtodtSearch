@@ -1,0 +1,110 @@
+name: nltodtsearch-local
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: local-postgres-only
+      POSTGRES_DB: nltodtsearch
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nltodtsearch"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [data]
+
+  migrate:
+    image: postgres:17-alpine
+    environment:
+      PGPASSWORD: local-postgres-only
+    volumes:
+      - ./database/migrations:/migrations:ro
+    command: ["sh", "-c", "for migration in /migrations/*.sql; do psql -v ON_ERROR_STOP=1 -h db -U postgres -d nltodtsearch -f \"$$migration\"; done"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    networks: [data]
+
+  agent:
+    build:
+      context: ./agent-service
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql://agent_service:local-agent-only@db:5432/nltodtsearch
+      MODEL_MODE: ${MODEL_MODE:-deterministic}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-4-6}
+      OPENAI_REVIEW_MODEL: ${OPENAI_REVIEW_MODEL:-gpt-4o-mini}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Run scripts/start.ps1 to create local-app/.env.local}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [services, data, egress]
+
+  api:
+    build:
+      context: ./api
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      DATABASE_URL: postgresql://api_service:local-api-only@db:5432/nltodtsearch
+      AGENT_SERVICE_URL: http://agent:8000
+      SESSION_TTL_HOURS: "8"
+      PERSISTENT_SESSION_TTL_DAYS: "30"
+      ENABLE_ACCOUNT_RECOVERY: "false"
+      CORS_ORIGIN: http://localhost:3000
+      PUBLIC_APP_URL: http://localhost:3000
+      MAIL_DELIVERY_MODE: ${MAIL_DELIVERY_MODE:-outbox}
+      SMTP_URL: ${SMTP_URL:-}
+      MAIL_FROM: ${MAIL_FROM:-NLtodtSearch <no-reply@hancockai.net>}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Run scripts/start.ps1 to create local-app/.env.local}
+    depends_on:
+      db:
+        condition: service_healthy
+      agent:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [services, data, api_egress]
+
+  web:
+    build:
+      context: ./web
+    ports:
+      - "3000:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [services, edge]
+
+volumes:
+  postgres_data:
+
+networks:
+  services:
+    internal: true
+  data:
+    internal: true
+  egress:
+  edge:
+  api_egress:

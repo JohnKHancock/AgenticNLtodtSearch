@@ -4,3 +4,13 @@ __pycache__/
 *.pyc
 .env
 .vscode/
+node_modules/
+dist/
+.pytest_cache/
+.coverage
+local-app/.env.local
+local-app/**/.env.local
+local-app/postgres-data/
+local-app/**/.npm-cache/
+*.tsbuildinfo
+images/*
