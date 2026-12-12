@@ -136,6 +136,69 @@ CREATE TABLE app.public_reports (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE app.usage_events (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    user_id uuid,
+    event_type text NOT NULL,
+    status text NOT NULL DEFAULT 'completed',
+    session_id uuid,
+    agent_run_id uuid,
+    client_no text,
+    matter_no text,
+    metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+    schema_version integer NOT NULL DEFAULT 1,
+    occurred_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE app.token_usage_events (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    session_id uuid,
+    agent_run_id uuid,
+    client_no text,
+    matter_no text,
+    request_kind text NOT NULL,
+    provider text NOT NULL,
+    model_name text NOT NULL,
+    input_tokens integer CHECK (input_tokens IS NULL OR input_tokens >= 0),
+    output_tokens integer CHECK (output_tokens IS NULL OR output_tokens >= 0),
+    cached_tokens integer CHECK (cached_tokens IS NULL OR cached_tokens >= 0),
+    total_tokens integer NOT NULL CHECK (total_tokens >= 0),
+    measurement_source text NOT NULL DEFAULT 'provider_reported',
+    status text NOT NULL DEFAULT 'completed',
+    idempotency_key text NOT NULL UNIQUE,
+    occurred_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE app.time_entries (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    session_id uuid NOT NULL,
+    started_at timestamptz NOT NULL,
+    stopped_at timestamptz,
+    duration_seconds integer CHECK (duration_seconds IS NULL OR duration_seconds >= 0),
+    stop_reason text,
+    source text NOT NULL DEFAULT 'matter_timer',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CHECK ((stopped_at IS NULL AND duration_seconds IS NULL) OR (stopped_at IS NOT NULL AND duration_seconds IS NOT NULL))
+);
+
+CREATE TABLE app.report_audit_log (
+    id uuid PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    administrator_id uuid NOT NULL,
+    report_type text NOT NULL,
+    action text NOT NULL CHECK (action IN ('view', 'export', 'denied')),
+    filter_summary jsonb NOT NULL DEFAULT '{}'::jsonb,
+    export_format text,
+    result_status text NOT NULL DEFAULT 'completed',
+    request_correlation_id uuid NOT NULL,
+    occurred_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE INDEX sessions_owner_updated_idx ON app.sessions(owner_id, updated_at DESC);
 CREATE INDEX sessions_owner_matter_idx ON app.sessions(owner_id, client_no, matter_no, title);
 CREATE INDEX messages_session_created_idx ON app.messages(session_id, created_at);
@@ -143,6 +206,18 @@ CREATE INDEX documents_session_created_idx ON app.documents(session_id, created_
 CREATE INDEX shares_grantee_idx ON app.shares(grantee_user_id);
 CREATE INDEX password_reset_user_idx ON app.password_reset_tokens(user_id, created_at DESC);
 CREATE INDEX mail_outbox_recipient_idx ON app.mail_outbox(recipient, created_at DESC);
+CREATE INDEX usage_events_tenant_time_idx ON app.usage_events(tenant_id, occurred_at DESC);
+CREATE INDEX usage_events_user_time_idx ON app.usage_events(user_id, occurred_at DESC);
+CREATE INDEX usage_events_type_time_idx ON app.usage_events(event_type, occurred_at DESC);
+CREATE INDEX usage_events_matter_time_idx ON app.usage_events(tenant_id, client_no, matter_no, occurred_at DESC);
+CREATE INDEX token_events_tenant_time_idx ON app.token_usage_events(tenant_id, occurred_at DESC);
+CREATE INDEX token_events_user_time_idx ON app.token_usage_events(user_id, occurred_at DESC);
+CREATE INDEX token_events_provider_model_idx ON app.token_usage_events(provider, model_name, occurred_at DESC);
+CREATE INDEX token_events_matter_time_idx ON app.token_usage_events(tenant_id, client_no, matter_no, occurred_at DESC);
+CREATE INDEX time_entries_tenant_time_idx ON app.time_entries(tenant_id, started_at DESC);
+CREATE INDEX time_entries_user_time_idx ON app.time_entries(user_id, started_at DESC);
+CREATE UNIQUE INDEX time_entries_one_open_session_idx ON app.time_entries(session_id) WHERE stopped_at IS NULL;
+CREATE INDEX report_audit_tenant_time_idx ON app.report_audit_log(tenant_id, occurred_at DESC);
 
 RESET ROLE;
 GRANT USAGE ON SCHEMA app TO agent_service;

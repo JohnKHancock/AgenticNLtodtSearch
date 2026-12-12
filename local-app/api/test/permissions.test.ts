@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canManageSession, canRead, canRunAgent } from "../src/permissions.js";
+import { canManageSession, canRead, canRunAgent, isAdministrator } from "../src/permissions.js";
 
 test("viewer can read but cannot invoke or manage", () => {
   assert.equal(canRead("viewer"), true);
@@ -17,4 +17,11 @@ test("owner has full session permissions", () => {
   assert.equal(canRead("owner"), true);
   assert.equal(canRunAgent("owner", false), true);
   assert.equal(canManageSession("owner"), true);
+});
+
+test("only the admin role can access administration", () => {
+  assert.equal(isAdministrator("admin"), true);
+  assert.equal(isAdministrator("user"), false);
+  assert.equal(isAdministrator("expert"), false);
+  assert.equal(isAdministrator(undefined), false);
 });

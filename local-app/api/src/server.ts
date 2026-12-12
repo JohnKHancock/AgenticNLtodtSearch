@@ -6,6 +6,8 @@ import { authenticate, hashToken } from "./auth.js";
 import { dbReady, pool } from "./db.js";
 import { deliverMail } from "./mail.js";
 import { canManageSession, canRead, canRunAgent } from "./permissions.js";
+import { adminRouter } from "./admin.js";
+import { closeTimerEntry, recordTokenUsage, recordUsageEvent } from "./reporting.js";
 import type { AuthenticatedRequest, SharePermission } from "./types.js";
 
 const app = express();
@@ -30,6 +32,7 @@ if (!internalServiceToken) {
 
 app.disable("x-powered-by");
 app.use(express.json({ limit: "256kb" }));
+app.use("/admin", adminRouter);
 
 function asyncRoute(
   handler: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void>,
@@ -126,6 +129,7 @@ app.post("/auth/register", asyncRoute(async (req, res) => {
     );
     await client.query("COMMIT");
     const token = await createAuthSession(userId);
+    await recordUsageEvent({ tenantId, userId, eventType: "account_registered" });
     const delivery = await deliverMail(email, "welcome", "Welcome to NLtodtSearch",
       "Welcome to the NLtodtSearch Application! Brought to you by hancockai.net!",
     ).catch(() => ({ mode: "outbox" as const, status: "failed" as const }));
@@ -147,7 +151,7 @@ app.post("/auth/login", asyncRoute(async (req, res) => {
   const password = text(req.body?.password, 200);
   const keepLoggedIn = req.body?.keepLoggedIn === true;
   const result = await pool.query(
-    "SELECT id, username, public_username, role, password_hash FROM app.users WHERE username = $1 OR lower(email) = $1",
+    "SELECT id, tenant_id, username, public_username, role, password_hash FROM app.users WHERE username = $1 OR lower(email) = $1",
     [identifier],
   );
   const user = result.rows[0];
@@ -156,6 +160,7 @@ app.post("/auth/login", asyncRoute(async (req, res) => {
     return;
   }
   const token = await createAuthSession(user.id, keepLoggedIn);
+  await recordUsageEvent({ tenantId: user.tenant_id, userId: user.id, eventType: "sign_in" });
   res.json({ token, user: { id: user.id, username: user.username, role: user.role, publicUsername: user.public_username } });
 }));
 
@@ -257,6 +262,14 @@ app.post("/logout", authenticate, asyncRoute(async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await client.query(
+      `UPDATE app.time_entries
+          SET stopped_at = now(),
+              duration_seconds = GREATEST(0, floor(extract(epoch FROM (now() - started_at)))::integer),
+              stop_reason = 'logout'
+        WHERE user_id = $1::uuid AND stopped_at IS NULL`,
+      [req.user!.id],
+    );
     const stopped = await client.query(
       `UPDATE app.sessions
           SET elapsed_seconds = elapsed_seconds + GREATEST(0, floor(extract(epoch FROM (now() - timer_started_at)))::integer),
@@ -274,6 +287,7 @@ app.post("/logout", authenticate, asyncRoute(async (req, res) => {
       timeEntries = [...timeEntries, ...activeEntry.rows];
     }
     await client.query("DELETE FROM app.auth_sessions WHERE token_hash = $1", [hashToken(raw)]);
+    await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "sign_out" }, client);
     await client.query("COMMIT");
     res.json({ timeEntries });
   } catch (error) {
@@ -318,6 +332,7 @@ app.post("/sessions", authenticate, asyncRoute(async (req, res) => {
     "INSERT INTO app.sessions (id, tenant_id, owner_id, client_no, matter_no, title) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6)",
     [id, req.user!.tenantId, req.user!.id, clientNo, matterNo, title],
   );
+  await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "session_created", sessionId: id });
   res.status(201).json({ session: { id, client_no: clientNo, matter_no: matterNo, title, permission: "owner", version: 1, elapsed_seconds: 0, timer_started_at: null, total_tokens_used: 0, document_count: 0, document_bytes: 0 } });
 }));
 
@@ -362,6 +377,8 @@ app.delete("/sessions/:id", authenticate, asyncRoute(async (req, res) => {
     res.status(403).json({ error: "Only the owner can delete a session" });
     return;
   }
+  await closeTimerEntry(req.params.id, "administrative_recovery");
+  await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "session_deleted", sessionId: req.params.id });
   await pool.query("DELETE FROM app.sessions WHERE id = $1::uuid", [req.params.id]);
   res.status(204).end();
 }));
@@ -380,6 +397,7 @@ app.post("/sessions/:id/clear", authenticate, asyncRoute(async (req, res) => {
       "UPDATE app.sessions SET total_tokens_used = 0, updated_at = now(), version = version + 1 WHERE id = $1::uuid",
       [req.params.id],
     );
+    await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "session_cleared", sessionId: req.params.id }, client);
     await client.query("COMMIT");
     res.status(204).end();
   } catch (error) {
@@ -397,13 +415,27 @@ app.post("/sessions/:id/timer/:action", authenticate, asyncRoute(async (req, res
     return;
   }
   const action = req.params.action;
-  if (action === "start") {
-    await pool.query(
+  if (!['start', 'stop', 'reset'].includes(action)) {
+    res.status(400).json({ error: "Timer action must be start, stop, or reset" });
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    if (action === "start") {
+    await client.query(
       "UPDATE app.sessions SET timer_started_at = COALESCE(timer_started_at, now()) WHERE id = $1::uuid",
       [req.params.id],
     );
-  } else if (action === "stop") {
-    await pool.query(
+    await client.query(
+      `INSERT INTO app.time_entries (id, tenant_id, user_id, session_id, started_at)
+       VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, now())
+       ON CONFLICT (session_id) WHERE stopped_at IS NULL DO NOTHING`,
+      [randomUUID(), req.user!.tenantId, req.user!.id, req.params.id],
+    );
+    } else if (action === "stop") {
+    await closeTimerEntry(req.params.id, "stop", client);
+    await client.query(
       `UPDATE app.sessions
           SET elapsed_seconds = elapsed_seconds + CASE WHEN timer_started_at IS NULL THEN 0
               ELSE GREATEST(0, floor(extract(epoch FROM (now() - timer_started_at)))::integer) END,
@@ -411,20 +443,26 @@ app.post("/sessions/:id/timer/:action", authenticate, asyncRoute(async (req, res
         WHERE id = $1::uuid`,
       [req.params.id],
     );
-  } else if (action === "reset") {
-    await pool.query(
+    } else {
+    await closeTimerEntry(req.params.id, "reset", client);
+    await client.query(
       "UPDATE app.sessions SET elapsed_seconds = 0, timer_started_at = NULL WHERE id = $1::uuid",
       [req.params.id],
     );
-  } else {
-    res.status(400).json({ error: "Timer action must be start, stop, or reset" });
-    return;
+    }
+    await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: `timer_${action}`, sessionId: req.params.id }, client);
+    const result = await client.query(
+      "SELECT elapsed_seconds, timer_started_at FROM app.sessions WHERE id = $1::uuid",
+      [req.params.id],
+    );
+    await client.query("COMMIT");
+    res.json({ timer: result.rows[0] });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-  const result = await pool.query(
-    "SELECT elapsed_seconds, timer_started_at FROM app.sessions WHERE id = $1::uuid",
-    [req.params.id],
-  );
-  res.json({ timer: result.rows[0] });
 }));
 
 app.post("/sessions/:id/run", authenticate, asyncRoute(async (req, res) => {
@@ -453,6 +491,14 @@ app.post("/sessions/:id/run", authenticate, asyncRoute(async (req, res) => {
     storedDocument = stored.rows[0];
   }
   const runId = randomUUID();
+  await recordUsageEvent({
+    tenantId: req.user!.tenantId,
+    userId: req.user!.id,
+    eventType: storedDocument ? "document_analysis_started" : "agent_request_started",
+    status: "started",
+    sessionId: req.params.id,
+    agentRunId: runId,
+  });
   await pool.query(
     "INSERT INTO app.messages (id, session_id, author_id, role, content) VALUES ($1::uuid, $2::uuid, $3::uuid, 'user', $4)",
     [randomUUID(), req.params.id, req.user!.id, objective],
@@ -460,6 +506,7 @@ app.post("/sessions/:id/run", authenticate, asyncRoute(async (req, res) => {
   if (storedDocument) {
     const { response, body } = await analyzeStoredPdf(storedDocument.filename, storedDocument.content, objective);
     if (!response.ok) {
+      await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_analysis_failed", status: "failed", sessionId: req.params.id, agentRunId: runId });
       res.status(response.status >= 400 && response.status < 500 ? response.status : 502).json({
         error: body.detail ?? "The private agent service could not analyze the PDF",
       });
@@ -474,6 +521,14 @@ app.post("/sessions/:id/run", authenticate, asyncRoute(async (req, res) => {
       "UPDATE app.sessions SET updated_at = now(), version = version + 1, total_tokens_used = total_tokens_used + $2 WHERE id = $1::uuid",
       [req.params.id, Number(body.token_usage ?? 0)],
     );
+    await recordTokenUsage({
+      tenantId: req.user!.tenantId, userId: req.user!.id, sessionId: req.params.id, agentRunId: runId,
+      requestKind: "document_analysis", provider: String(body.model_provider ?? "unknown"),
+      modelName: String(body.model_name ?? "unknown"), totalTokens: Number(body.token_usage ?? 0),
+      measurementSource: body.model_provider === "deterministic" ? "estimated" : "provider_reported",
+      idempotencyKey: `document-analysis:${runId}`,
+    });
+    await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_analysis_completed", sessionId: req.params.id, agentRunId: runId });
     res.json({ analysis: body });
     return;
   }
@@ -498,10 +553,14 @@ app.post("/sessions/:id/run", authenticate, asyncRoute(async (req, res) => {
       }),
       signal: controller.signal,
     });
+  } catch (error) {
+    await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "agent_request_failed", status: "failed", sessionId: req.params.id, agentRunId: runId });
+    throw error;
   } finally {
     clearTimeout(timer);
   }
   if (!agentResponse.ok) {
+    await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "agent_request_failed", status: "failed", sessionId: req.params.id, agentRunId: runId });
     res.status(502).json({ error: "The private agent service could not complete the request" });
     return;
   }
@@ -515,6 +574,14 @@ app.post("/sessions/:id/run", authenticate, asyncRoute(async (req, res) => {
     "UPDATE app.sessions SET updated_at = now(), version = version + 1, total_tokens_used = total_tokens_used + $2 WHERE id = $1::uuid",
     [req.params.id, Number(result.token_usage ?? 0)],
   );
+  await recordTokenUsage({
+    tenantId: req.user!.tenantId, userId: req.user!.id, sessionId: req.params.id, agentRunId: runId,
+    requestKind: "agent_request", provider: String(result.model_provider ?? "unknown"),
+    modelName: String(result.model_name ?? "unknown"), totalTokens: Number(result.token_usage ?? 0),
+    measurementSource: result.model_provider === "deterministic" ? "estimated" : "provider_reported",
+    idempotencyKey: `agent-request:${runId}`,
+  });
+  await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "agent_request_completed", sessionId: req.params.id, agentRunId: runId });
   res.json({ result });
 }));
 
@@ -554,6 +621,10 @@ app.post(
        VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'application/pdf', $5, $6)`,
       [id, req.params.id, req.user!.id, filename, uploaded.size, uploaded.buffer],
     );
+    await recordUsageEvent({
+      tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_uploaded",
+      sessionId: req.params.id, metadata: { sizeBytes: uploaded.size },
+    });
     res.status(201).json({ document: { id, filename, content_type: "application/pdf", size_bytes: uploaded.size } });
   }),
 );
@@ -604,8 +675,11 @@ app.post("/sessions/:id/documents/:documentId/analyze", authenticate, asyncRoute
     res.status(404).json({ error: "Document not found" });
     return;
   }
+  const analysisId = randomUUID();
+  await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_analysis_started", status: "started", sessionId: req.params.id, agentRunId: analysisId });
   const { response: agentResponse, body: responseBody } = await analyzeStoredPdf(stored.rows[0].filename, stored.rows[0].content, context);
   if (!agentResponse.ok) {
+    await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_analysis_failed", status: "failed", sessionId: req.params.id, agentRunId: analysisId });
     res.status(agentResponse.status >= 400 && agentResponse.status < 500 ? agentResponse.status : 502).json({
       error: responseBody.detail ?? "The private agent service could not analyze the PDF",
     });
@@ -620,6 +694,14 @@ app.post("/sessions/:id/documents/:documentId/analyze", authenticate, asyncRoute
     "UPDATE app.sessions SET updated_at = now(), version = version + 1, total_tokens_used = total_tokens_used + $2 WHERE id = $1::uuid",
     [req.params.id, Number(responseBody.token_usage ?? 0)],
   );
+  await recordTokenUsage({
+    tenantId: req.user!.tenantId, userId: req.user!.id, sessionId: req.params.id, agentRunId: analysisId,
+    requestKind: "document_analysis", provider: String(responseBody.model_provider ?? "unknown"),
+    modelName: String(responseBody.model_name ?? "unknown"), totalTokens: Number(responseBody.token_usage ?? 0),
+    measurementSource: responseBody.model_provider === "deterministic" ? "estimated" : "provider_reported",
+    idempotencyKey: `document-analysis:${analysisId}`,
+  });
+  await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_analysis_completed", sessionId: req.params.id, agentRunId: analysisId });
   res.json({ analysis: responseBody });
 }));
 

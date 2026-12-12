@@ -1,4 +1,8 @@
-import type { SharePermission } from "./types.js";
+import type { SharePermission, UserRole } from "./types.js";
+
+export function isAdministrator(role: UserRole | undefined): boolean {
+  return role === "admin";
+}
 
 export function canRead(permission: SharePermission | null): boolean {
   return permission === "owner" || permission === "viewer" || permission === "collaborator";

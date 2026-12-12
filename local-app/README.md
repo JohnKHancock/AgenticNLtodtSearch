@@ -19,7 +19,9 @@ pwsh -File scripts/start.ps1
 
 The first registered account becomes the local administrator. Later accounts are standard users. The default deterministic model mode works offline and does not consume model credits.
 
-The landing page supports sign-in by username or email, account creation, username lookup, password reset, and optional 30-day persistent sessions. In the default `MAIL_DELIVERY_MODE=outbox`, welcome and password-reset messages are written to the `app.mail_outbox` table rather than sent externally. Set `MAIL_DELIVERY_MODE=smtp`, `SMTP_URL`, and `MAIL_FROM` in `.env.local` to use an SMTP provider.
+The landing page supports sign-in by username or email, account creation, and optional 30-day persistent sessions. Username and password recovery remain disabled for local testing. In the default `MAIL_DELIVERY_MODE=outbox`, welcome messages are written to the `app.mail_outbox` table rather than sent externally. Set `MAIL_DELIVERY_MODE=smtp`, `SMTP_URL`, and `MAIL_FROM` in `.env.local` to use an SMTP provider.
+
+Administrators see an **Administration** button after signing in. The portal provides Overview, Usage, Tokens, Time, and Audit reports with hourly, daily, monthly, yearly, or custom ranges. Usage and Tokens include client/matter-number breakdowns. The portal also supports user and time-zone filtering, sortable and paginated tables, user summaries, and CSV/Excel exports. See [ADMIN_PORTAL.md](ADMIN_PORTAL.md) for metric definitions and coverage limits.
 
 PDF files can be uploaded and stored privately within a session without triggering analysis. The local limit is 25 MB per PDF. Use **Manage Files** on a session card to review storage, request a specific analysis, delete selected files, or delete all session files. Stored PDFs are held in the local PostgreSQL volume and are removed automatically when their session is deleted.
 
@@ -49,4 +51,4 @@ The repository-root `.env` supplies `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` to 
 
 Implemented: local authentication, owner/viewer authorization, private sessions, agent runs, dtSearch syntax validation, ambiguity/alternatives, immutable public snapshots, public profiles/search, reporting, unpublish revocation, tenant-aware sharing records, health checks, and least-privilege database roles.
 
-Reserved by the schema but not yet exposed in this local slice: expert assignment/review workflows, document upload/OCR, account recovery/email verification, enterprise SSO, and production moderation operations. Public web indexing is intentionally not enabled for a local-only environment.
+Reserved by the schema but not yet exposed in this local slice: expert assignment/review workflows, account recovery/email verification, enterprise SSO, and production moderation operations. Public web indexing is intentionally not enabled for a local-only environment.

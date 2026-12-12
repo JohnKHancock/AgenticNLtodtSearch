@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { getToken, request, setToken } from "./api";
+import { AdminPortal } from "./AdminPortal";
 
 type User = { id: string; username: string; role: string; publicUsername: string | null };
 type SessionSummary = { id: string; client_no: string; matter_no: string; title: string; permission: string; public_id?: string; updated_at?: string; elapsed_seconds: number; timer_started_at: string | null; total_tokens_used: number; document_count: number; document_bytes: number | string };
@@ -50,6 +51,7 @@ export function App() {
   const [documentUploadOpen, setDocumentUploadOpen] = useState(false);
   const [manageFilesTarget, setManageFilesTarget] = useState<SessionSummary | null>(null);
   const [preferredDocumentId, setPreferredDocumentId] = useState("");
+  const [adminOpen, setAdminOpen] = useState(window.location.pathname.startsWith("/admin"));
 
   const loadSessions = async () => {
     const data = await request<{ sessions: SessionSummary[] }>("/sessions");
@@ -160,12 +162,26 @@ export function App() {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
+  const showAdministration = () => {
+    window.history.pushState({}, "", "/admin");
+    setAdminOpen(true);
+  };
+  const showWorkspace = () => {
+    window.history.pushState({}, "", "/");
+    setAdminOpen(false);
+  };
+
+  if (adminOpen && user.role === "admin") {
+    return <AdminPortal username={user.username} onBack={showWorkspace} onSignOut={() => void signOut()} />;
+  }
+
   return (
     <div className="shell">
       <header className="topbar">
         <div><span className="brand-mark">NL</span><strong>NLtodtSearch</strong><span className="pilot">LOCAL PILOT</span></div>
         <div className="top-actions">
           <span className="identity">{user.username} · {user.role}</span>
+          {user.role === "admin" && <button className="ghost" onClick={showAdministration}>Administration</button>}
           <button className="ghost" onClick={() => void signOut()}>Sign out</button>
         </div>
       </header>

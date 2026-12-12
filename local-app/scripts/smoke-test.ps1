@@ -23,9 +23,9 @@ function Invoke-Json {
     Invoke-RestMethod @parameters
 }
 
-$owner = Invoke-Json POST "$base/auth/register" @{ username = $ownerName; password = $password }
-$viewer = Invoke-Json POST "$base/auth/register" @{ username = $viewerName; password = $password }
-$session = Invoke-Json POST "$base/sessions" @{ title = "Local smoke test" } $owner.token
+$owner = Invoke-Json POST "$base/auth/register" @{ email = "$ownerName@example.test"; username = $ownerName; password = $password; confirmPassword = $password }
+$viewer = Invoke-Json POST "$base/auth/register" @{ email = "$viewerName@example.test"; username = $viewerName; password = $password; confirmPassword = $password }
+$session = Invoke-Json POST "$base/sessions" @{ clientNo = "SMOKE"; matterNo = "$stamp"; title = "Local smoke test" } $owner.token
 $sessionId = $session.session.id
 
 $run = Invoke-Json POST "$base/sessions/$sessionId/run" @{
