@@ -9,6 +9,7 @@ import { canManageSession, canRead, canRunAgent } from "./permissions.js";
 import { adminRouter } from "./admin.js";
 import { closeTimerEntry, recordTokenUsage, recordUsageEvent } from "./reporting.js";
 import type { AuthenticatedRequest, SharePermission } from "./types.js";
+import { cognitoEnabled, cognitoSetNewPassword, cognitoSignIn, deletePdf, getPdf, putPdf, s3UploadsEnabled } from "./aws.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 3001);
@@ -19,6 +20,8 @@ const persistentSessionDays = Number(process.env.PERSISTENT_SESSION_TTL_DAYS ?? 
 const publicAppUrl = process.env.PUBLIC_APP_URL ?? "http://localhost:3000";
 const internalServiceToken = process.env.INTERNAL_SERVICE_TOKEN ?? "";
 const accountRecoveryEnabled = process.env.ENABLE_ACCOUNT_RECOVERY === "true";
+const maxDailyRuns = Number(process.env.MAX_AGENT_RUNS_PER_USER_PER_DAY ?? 50);
+const maxDailyTokens = Number(process.env.MAX_TOKENS_PER_USER_PER_DAY ?? 200_000);
 const maxPdfBytes = 25 * 1024 * 1024;
 const pdfUpload = multer({
   storage: multer.memoryStorage(),
@@ -32,6 +35,11 @@ if (!internalServiceToken) {
 
 app.disable("x-powered-by");
 app.use(express.json({ limit: "256kb" }));
+app.use((req, _res, next) => {
+  if (req.url === "/api") req.url = "/";
+  else if (req.url.startsWith("/api/")) req.url = req.url.slice(4);
+  next();
+});
 app.use("/admin", adminRouter);
 
 function asyncRoute(
@@ -100,12 +108,78 @@ async function analyzeStoredPdf(filename: string, content: Buffer, context: stri
   }
 }
 
+type CognitoIdentity = { subject: string; username: string; email: string; groups: string[] };
+
+async function syncCognitoUser(identity: CognitoIdentity) {
+  const role = identity.groups.includes("admins") ? "admin" : identity.groups.includes("experts") ? "expert" : "user";
+  const username = identity.username.toLowerCase();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    let result = await client.query(
+      "SELECT id, tenant_id, username, public_username, role FROM app.users WHERE cognito_sub = $1 OR username = $2",
+      [identity.subject, username],
+    );
+    if (!result.rowCount) {
+      const tenantId = randomUUID();
+      const userId = randomUUID();
+      await client.query("INSERT INTO app.tenants (id, name) VALUES ($1::uuid, $2)", [tenantId, `${username}'s workspace`]);
+      await client.query(
+        `INSERT INTO app.users (id, tenant_id, email, username, password_hash, role, cognito_sub)
+         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7)`,
+        [userId, tenantId, identity.email || null, username, await bcrypt.hash(randomBytes(32).toString("hex"), 12), role, identity.subject],
+      );
+      result = await client.query("SELECT id, tenant_id, username, public_username, role FROM app.users WHERE id = $1::uuid", [userId]);
+    } else {
+      await client.query(
+        "UPDATE app.users SET cognito_sub = $1, email = COALESCE(NULLIF($2, ''), email), role = $3 WHERE id = $4::uuid",
+        [identity.subject, identity.email, role, result.rows[0].id],
+      );
+      result.rows[0].role = role;
+    }
+    await client.query("COMMIT");
+    return result.rows[0];
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function documentBytes(row: { content?: Buffer | null; object_key?: string | null }): Promise<Buffer> {
+  if (row.object_key) return getPdf(row.object_key);
+  if (row.content) return row.content;
+  throw new Error("Document content is unavailable");
+}
+
+async function usageQuotaExceeded(userId: string): Promise<string | null> {
+  const result = await pool.query(
+    `SELECT
+       (SELECT count(*)::int FROM app.usage_events
+         WHERE user_id = $1::uuid AND event_type IN ('agent_request_started', 'document_analysis_started')
+           AND occurred_at >= date_trunc('day', now() AT TIME ZONE 'UTC')) AS runs,
+       (SELECT COALESCE(sum(total_tokens), 0)::bigint FROM app.token_usage_events
+         WHERE user_id = $1::uuid AND occurred_at >= date_trunc('day', now() AT TIME ZONE 'UTC')) AS tokens`,
+    [userId],
+  );
+  if (Number(result.rows[0].runs) >= maxDailyRuns) return "Daily agent-run limit reached";
+  if (Number(result.rows[0].tokens) >= maxDailyTokens) return "Daily model-token limit reached";
+  return null;
+}
+
 app.get("/health", (_req, res) => res.json({ status: "ok" }));
+app.get("/config", (_req, res) => res.json({ authentication: cognitoEnabled ? "cognito" : "local", registrationEnabled: !cognitoEnabled }));
 app.get("/ready", async (_req, res) => {
-  res.status((await dbReady()) ? 200 : 503).json({ status: (await dbReady()) ? "ready" : "not_ready" });
+  const ready = await dbReady();
+  res.status(ready ? 200 : 503).json({ status: ready ? "ready" : "not_ready" });
 });
 
 app.post("/auth/register", asyncRoute(async (req, res) => {
+  if (cognitoEnabled) {
+    res.status(404).json({ error: "Accounts are created by the pilot administrator" });
+    return;
+  }
   const email = text(req.body?.email, 254).toLowerCase();
   const username = text(req.body?.username, 32).toLowerCase();
   const password = text(req.body?.password, 200);
@@ -150,6 +224,28 @@ app.post("/auth/login", asyncRoute(async (req, res) => {
   const identifier = text(req.body?.identifier ?? req.body?.username, 254).toLowerCase();
   const password = text(req.body?.password, 200);
   const keepLoggedIn = req.body?.keepLoggedIn === true;
+  if (cognitoEnabled) {
+    try {
+      const signIn = await cognitoSignIn(identifier, password);
+      if (signIn.challenge) {
+        res.json({ challenge: "NEW_PASSWORD_REQUIRED", challengeSession: signIn.session, username: signIn.username });
+        return;
+      }
+      const user = await syncCognitoUser(signIn.identity);
+      const token = await createAuthSession(user.id, keepLoggedIn);
+      await recordUsageEvent({ tenantId: user.tenant_id, userId: user.id, eventType: "sign_in" });
+      res.json({ token, user: { id: user.id, username: user.username, role: user.role, publicUsername: user.public_username } });
+    } catch (error) {
+      const failure = error as { name?: string; message?: string };
+      if (failure.name === "NotAuthorizedException" || failure.name === "UserNotFoundException") {
+        res.status(401).json({ error: "Invalid username or password" });
+      } else {
+        console.error("Post-Cognito sign-in failure", { name: failure.name, message: failure.message });
+        res.status(503).json({ error: "Your credentials were accepted, but the application could not start a session. Please try again shortly." });
+      }
+    }
+    return;
+  }
   const result = await pool.query(
     "SELECT id, tenant_id, username, public_username, role, password_hash FROM app.users WHERE username = $1 OR lower(email) = $1",
     [identifier],
@@ -162,6 +258,31 @@ app.post("/auth/login", asyncRoute(async (req, res) => {
   const token = await createAuthSession(user.id, keepLoggedIn);
   await recordUsageEvent({ tenantId: user.tenant_id, userId: user.id, eventType: "sign_in" });
   res.json({ token, user: { id: user.id, username: user.username, role: user.role, publicUsername: user.public_username } });
+}));
+
+app.post("/auth/new-password", asyncRoute(async (req, res) => {
+  if (!cognitoEnabled) {
+    res.status(404).json({ error: "Temporary-password authentication is not enabled" });
+    return;
+  }
+  const username = text(req.body?.username, 254);
+  const challengeSession = text(req.body?.challengeSession, 4096);
+  const newPassword = text(req.body?.newPassword, 200);
+  const confirmPassword = text(req.body?.confirmPassword, 200);
+  const keepLoggedIn = req.body?.keepLoggedIn === true;
+  if (!username || !challengeSession || newPassword.length < 12 || newPassword !== confirmPassword) {
+    res.status(400).json({ error: "Enter matching new passwords of at least 12 characters" });
+    return;
+  }
+  try {
+    const identity = await cognitoSetNewPassword(username, newPassword, challengeSession);
+    const user = await syncCognitoUser(identity);
+    const token = await createAuthSession(user.id, keepLoggedIn);
+    await recordUsageEvent({ tenantId: user.tenant_id, userId: user.id, eventType: "first_password_changed" });
+    res.json({ token, user: { id: user.id, username: user.username, role: user.role, publicUsername: user.public_username } });
+  } catch {
+    res.status(400).json({ error: "The temporary-password session expired or the new password does not meet policy" });
+  }
 }));
 
 app.post("/auth/forgot-username", asyncRoute(async (req, res) => {
@@ -379,7 +500,9 @@ app.delete("/sessions/:id", authenticate, asyncRoute(async (req, res) => {
   }
   await closeTimerEntry(req.params.id, "administrative_recovery");
   await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "session_deleted", sessionId: req.params.id });
+  const objects = await pool.query("SELECT object_key FROM app.documents WHERE session_id = $1::uuid AND object_key IS NOT NULL", [req.params.id]);
   await pool.query("DELETE FROM app.sessions WHERE id = $1::uuid", [req.params.id]);
+  await Promise.all(objects.rows.map((row) => deletePdf(row.object_key)));
   res.status(204).end();
 }));
 
@@ -471,6 +594,11 @@ app.post("/sessions/:id/run", authenticate, asyncRoute(async (req, res) => {
     res.status(403).json({ error: "This permission cannot invoke the agent" });
     return;
   }
+  const quotaError = await usageQuotaExceeded(req.user!.id);
+  if (quotaError) {
+    res.status(429).json({ error: quotaError });
+    return;
+  }
   const objective = text(req.body?.objective, 10_000);
   const documentId = text(req.body?.documentId, 50);
   const strategy = ["precise", "balanced", "broad", "compare"].includes(req.body?.strategy) ? req.body.strategy : "balanced";
@@ -481,14 +609,14 @@ app.post("/sessions/:id/run", authenticate, asyncRoute(async (req, res) => {
   let storedDocument: { filename: string; content: Buffer } | null = null;
   if (documentId) {
     const stored = await pool.query(
-      "SELECT filename, content FROM app.documents WHERE id = $1::uuid AND session_id = $2::uuid",
+      "SELECT filename, content, object_key FROM app.documents WHERE id = $1::uuid AND session_id = $2::uuid",
       [documentId, req.params.id],
     );
     if (!stored.rowCount) {
       res.status(404).json({ error: "The selected PDF was not found in this session" });
       return;
     }
-    storedDocument = stored.rows[0];
+    storedDocument = { filename: stored.rows[0].filename, content: await documentBytes(stored.rows[0]) };
   }
   const runId = randomUUID();
   await recordUsageEvent({
@@ -616,11 +744,18 @@ app.post(
     }
     const id = randomUUID();
     const filename = safeFilename(uploaded.originalname);
-    await pool.query(
-      `INSERT INTO app.documents (id, session_id, uploaded_by, filename, content_type, size_bytes, content)
-       VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'application/pdf', $5, $6)`,
-      [id, req.params.id, req.user!.id, filename, uploaded.size, uploaded.buffer],
-    );
+    const objectKey = s3UploadsEnabled ? `${req.user!.tenantId}/${req.params.id}/${id}.pdf` : null;
+    if (objectKey) await putPdf(objectKey, uploaded.buffer);
+    try {
+      await pool.query(
+        `INSERT INTO app.documents (id, session_id, uploaded_by, filename, content_type, size_bytes, content, object_key)
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'application/pdf', $5, $6, $7)`,
+        [id, req.params.id, req.user!.id, filename, uploaded.size, objectKey ? null : uploaded.buffer, objectKey],
+      );
+    } catch (error) {
+      if (objectKey) await deletePdf(objectKey).catch(() => undefined);
+      throw error;
+    }
     await recordUsageEvent({
       tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_uploaded",
       sessionId: req.params.id, metadata: { sizeBytes: uploaded.size },
@@ -636,13 +771,14 @@ app.delete("/sessions/:id/documents/:documentId", authenticate, asyncRoute(async
     return;
   }
   const result = await pool.query(
-    "DELETE FROM app.documents WHERE id = $1::uuid AND session_id = $2::uuid RETURNING id",
+    "DELETE FROM app.documents WHERE id = $1::uuid AND session_id = $2::uuid RETURNING id, object_key",
     [req.params.documentId, req.params.id],
   );
   if (!result.rowCount) {
     res.status(404).json({ error: "Document not found" });
     return;
   }
+  if (result.rows[0].object_key) await deletePdf(result.rows[0].object_key);
   res.status(204).end();
 }));
 
@@ -652,7 +788,8 @@ app.delete("/sessions/:id/documents", authenticate, asyncRoute(async (req, res) 
     res.status(403).json({ error: "Only the owner can delete documents" });
     return;
   }
-  const result = await pool.query("DELETE FROM app.documents WHERE session_id = $1::uuid", [req.params.id]);
+  const result = await pool.query("DELETE FROM app.documents WHERE session_id = $1::uuid RETURNING object_key", [req.params.id]);
+  await Promise.all(result.rows.filter((row) => row.object_key).map((row) => deletePdf(row.object_key)));
   res.json({ deleted: result.rowCount ?? 0 });
 }));
 
@@ -662,13 +799,18 @@ app.post("/sessions/:id/documents/:documentId/analyze", authenticate, asyncRoute
     res.status(403).json({ error: "This permission cannot analyze documents" });
     return;
   }
+  const quotaError = await usageQuotaExceeded(req.user!.id);
+  if (quotaError) {
+    res.status(429).json({ error: quotaError });
+    return;
+  }
   const context = text(req.body?.context, 10_000);
   if (!context) {
     res.status(400).json({ error: "Describe the analysis to perform" });
     return;
   }
   const stored = await pool.query(
-    "SELECT filename, content FROM app.documents WHERE id = $1::uuid AND session_id = $2::uuid",
+    "SELECT filename, content, object_key FROM app.documents WHERE id = $1::uuid AND session_id = $2::uuid",
     [req.params.documentId, req.params.id],
   );
   if (!stored.rowCount) {
@@ -677,7 +819,11 @@ app.post("/sessions/:id/documents/:documentId/analyze", authenticate, asyncRoute
   }
   const analysisId = randomUUID();
   await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_analysis_started", status: "started", sessionId: req.params.id, agentRunId: analysisId });
-  const { response: agentResponse, body: responseBody } = await analyzeStoredPdf(stored.rows[0].filename, stored.rows[0].content, context);
+  const { response: agentResponse, body: responseBody } = await analyzeStoredPdf(
+    stored.rows[0].filename,
+    await documentBytes(stored.rows[0]),
+    context,
+  );
   if (!agentResponse.ok) {
     await recordUsageEvent({ tenantId: req.user!.tenantId, userId: req.user!.id, eventType: "document_analysis_failed", status: "failed", sessionId: req.params.id, agentRunId: analysisId });
     res.status(agentResponse.status >= 400 && agentResponse.status < 500 ? agentResponse.status : 502).json({

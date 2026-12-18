@@ -1,10 +1,10 @@
 # Product Requirements Document: AWS Pilot Deployment
 
-**Status:** Deployment planning  
+**Status:** Implemented deployment package; pending first AWS pilot deployment
 **Environment:** Controlled external testing pilot  
 **Region:** `us-east-1`  
 **Infrastructure tool:** Terraform  
-**Implementation status:** This document is a plan; it does not contain deployable infrastructure code
+**Implementation status:** Deployable Terraform, operator scripts, and AWS application-profile changes are in `infrastructure/` and `local-app/`. No AWS resources have been created by this implementation step.
 
 ## 1. Purpose
 
@@ -893,25 +893,32 @@ This option is appropriate only for short pauses during an active test period.
 
 ## 18. Recommended Defaults
 
-Unless changed before implementation, use:
+Approved pilot defaults and decisions are:
 
-- Dedicated AWS pilot account
-- `us-east-1`
-- CloudFront-generated hostname initially
+- Existing approved AWS account
+- `us-east-1` deployment region
+- Terraform state bucket: `20261215-agenticnltodtsearch-<AWS-account-id>`
+- Custom domain `hancock-ai-engineering.com`
+- U.S. geographic Bedrock inference only
+- Primary model: Claude Opus 5.5 (`us.anthropic.claude-opus-5-5`)
+- Independent review model: GPT-6 Luna (`us.openai.gpt-6-luna`)
 - Cognito administrator-created users with self-registration disabled
 - Operator-supplied username and Cognito temporary password
 - Forced password change on first sign-in
 - Administrator MFA enabled
-- Persistent Cognito/ECR/state foundation and disposable runtime
-- Database final snapshot retained between runtime deployments
+- Fully disposable pilot resources, identities, database, uploads, logs, and history
+- Retain only Terraform state until resource deletion is verified
+- No final database snapshot or application-data retention
 - One Node.js and one FastAPI Fargate task, maximum two each
 - Public-subnet Fargate egress with strict security groups for the pilot, no NAT Gateway
 - Single-AZ small RDS PostgreSQL instance
-- 7-day automated database backups
+- No automated database backups for the disposable pilot
 - 7-day CloudWatch application-log retention
 - S3 uploads deleted within 24 hours
 - WAF enabled before more than a small trusted test group is invited
 - Deterministic deployment smoke test followed by an approved live-model test
+- Approved monthly AWS budget alert threshold: `$75 USD`
+- Approved fixed safety shutdown: stop ECS services and RDS 12 hours after deployment
 - Budget alerts at 50%, 80%, 100% actual, and 100% forecasted spend
 
 ## 19. Definition of Done

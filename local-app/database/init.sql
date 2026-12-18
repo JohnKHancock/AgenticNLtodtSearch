@@ -1,5 +1,6 @@
 CREATE ROLE api_service LOGIN PASSWORD 'local-api-only';
 CREATE ROLE agent_service LOGIN PASSWORD 'local-agent-only';
+GRANT api_service, agent_service TO CURRENT_USER;
 
 CREATE SCHEMA app AUTHORIZATION api_service;
 CREATE SCHEMA agent AUTHORIZATION agent_service;
@@ -23,6 +24,7 @@ CREATE TABLE app.users (
     username text NOT NULL UNIQUE,
     public_username text UNIQUE,
     password_hash text NOT NULL,
+    cognito_sub text UNIQUE,
     role text NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'expert', 'admin')),
     created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -87,8 +89,10 @@ CREATE TABLE app.documents (
     filename text NOT NULL,
     content_type text NOT NULL DEFAULT 'application/pdf',
     size_bytes integer NOT NULL CHECK (size_bytes > 0),
-    content bytea NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
+    content bytea,
+    object_key text UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT documents_content_location_check CHECK (content IS NOT NULL OR object_key IS NOT NULL)
 );
 
 CREATE TABLE app.shares (

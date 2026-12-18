@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { request } from "./api";
 
-type AdminTab = "overview" | "usage" | "tokens" | "time" | "audit";
+type AdminTab = "overview" | "users" | "usage" | "tokens" | "time" | "audit";
 type Period = "hourly" | "daily" | "monthly" | "yearly" | "custom";
 type Row = Record<string, unknown>;
 type AdminUser = { id: string; username: string; role: string; created_at: string };
+type ManagedAccount = { username: string; email: string; enabled: boolean; status: string; role: "user" | "expert" | "admin"; createdAt: string | null };
 
 type ReportResponse = {
   summary?: Row;
@@ -136,6 +137,10 @@ export function AdminPortal({ username, onBack, onSignOut }: { username: string;
   const [error, setError] = useState("");
   const [exporting, setExporting] = useState(false);
   const [selectedUser, setSelectedUser] = useState<Row | null>(null);
+  const [accounts, setAccounts] = useState<ManagedAccount[]>([]);
+  const [createUserOpen, setCreateUserOpen] = useState(false);
+  const [accountNotice, setAccountNotice] = useState("");
+  const [deletingUsername, setDeletingUsername] = useState("");
 
   const queryString = useMemo(() => {
     const startDate = new Date(start);
@@ -150,6 +155,19 @@ export function AdminPortal({ username, onBack, onSignOut }: { username: string;
   }, [start, end, bucket, timeZone, userId]);
 
   const load = async () => {
+    if (tab === "users") {
+      setLoading(true);
+      setError("");
+      try {
+        const result = await request<{ users: ManagedAccount[] }>("/admin/accounts");
+        setAccounts(result.users);
+      } catch (reason) {
+        setError((reason as Error).message);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     if (!queryString) return;
     setLoading(true);
     setError("");
@@ -182,6 +200,32 @@ export function AdminPortal({ username, onBack, onSignOut }: { username: string;
       const result = await request<{ user: Row }>(`/admin/users/${id}/summary?${queryString}`);
       setSelectedUser(result.user);
     } catch (reason) { setError((reason as Error).message); }
+  };
+
+  const createAccount = async (input: { username: string; email: string; temporaryPassword: string; role: ManagedAccount["role"] }) => {
+    setError("");
+    setAccountNotice("");
+    await request("/admin/accounts", { method: "POST", body: JSON.stringify(input) });
+    setCreateUserOpen(false);
+    setAccountNotice(`${input.username} was created. Send the temporary password through a separate secure channel.`);
+    const result = await request<{ users: ManagedAccount[] }>("/admin/accounts");
+    setAccounts(result.users);
+  };
+
+  const deleteAccount = async (account: ManagedAccount) => {
+    if (!window.confirm(`Delete the login account “${account.username}”? The user will be signed out and will no longer be able to access the application.`)) return;
+    setDeletingUsername(account.username);
+    setError("");
+    setAccountNotice("");
+    try {
+      await request(`/admin/accounts/${encodeURIComponent(account.username)}`, { method: "DELETE" });
+      setAccounts((current) => current.filter((item) => item.username !== account.username));
+      setAccountNotice(`${account.username} was deleted.`);
+    } catch (reason) {
+      setError((reason as Error).message);
+    } finally {
+      setDeletingUsername("");
+    }
   };
 
   const exportReport = async (format: "xlsx" | "csv") => {
@@ -235,10 +279,10 @@ export function AdminPortal({ username, onBack, onSignOut }: { username: string;
   return <div className="admin-shell">
     <header className="topbar"><div><span className="brand-mark">NL</span><strong>NLtodtSearch</strong><span className="pilot">ADMINISTRATION</span></div><div className="top-actions"><span className="identity">{username} · admin</span><button className="ghost" onClick={onBack}>Workspace</button><button className="ghost" onClick={onSignOut}>Sign out</button></div></header>
     <div className="admin-layout">
-      <aside className="admin-nav"><h2>Administration</h2>{(["overview", "usage", "tokens", "time", "audit"] as AdminTab[]).map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => setTab(item)}>{label(item)}</button>)}<p>Reports contain operational metrics only. Private prompts, documents, and generated queries are excluded.</p></aside>
+      <aside className="admin-nav"><h2>Administration</h2>{(["overview", "users", "usage", "tokens", "time", "audit"] as AdminTab[]).map((item) => <button key={item} className={tab === item ? "active" : ""} onClick={() => setTab(item)}>{label(item)}</button>)}<p>Reports contain operational metrics only. Private prompts, documents, and generated queries are excluded.</p></aside>
       <main className="admin-main">
-        <div className="admin-title"><div><span className="eyebrow">ADMINISTRATIVE REPORTING</span><h1>{label(tab)}</h1><p>Usage, model-token consumption, and recorded matter time.</p></div>{["usage", "tokens", "time"].includes(tab) && <div className="admin-export"><button className="ghost" disabled={exporting || loading} onClick={() => void exportReport("csv")}>Export CSV</button><button className="primary" disabled={exporting || loading} onClick={() => void exportReport("xlsx")}>{exporting ? "Exporting…" : "Export Excel"}</button></div>}</div>
-        <section className="admin-filters" aria-label="Report filters">
+        <div className="admin-title"><div><span className="eyebrow">{tab === "users" ? "USER ADMINISTRATION" : "ADMINISTRATIVE REPORTING"}</span><h1>{label(tab)}</h1><p>{tab === "users" ? "Create and remove managed pilot accounts." : "Usage, model-token consumption, and recorded matter time."}</p></div>{tab === "users" ? <button className="primary" onClick={() => setCreateUserOpen(true)}>Create User</button> : ["usage", "tokens", "time"].includes(tab) && <div className="admin-export"><button className="ghost" disabled={exporting || loading} onClick={() => void exportReport("csv")}>Export CSV</button><button className="primary" disabled={exporting || loading} onClick={() => void exportReport("xlsx")}>{exporting ? "Exporting…" : "Export Excel"}</button></div>}</div>
+        {tab !== "users" && <section className="admin-filters" aria-label="Report filters">
           <label>Period<select value={period} onChange={(event) => choosePeriod(event.target.value as Period)}><option value="hourly">Hourly</option><option value="daily">Daily</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option><option value="custom">Custom</option></select></label>
           <label>Start<input type="datetime-local" value={start} onChange={(event) => { setPeriod("custom"); setStart(event.target.value); }} /></label>
           <label>End<input type="datetime-local" value={end} onChange={(event) => { setPeriod("custom"); setEnd(event.target.value); }} /></label>
@@ -246,10 +290,11 @@ export function AdminPortal({ username, onBack, onSignOut }: { username: string;
           <label>User<select value={userId} onChange={(event) => setUserId(event.target.value)}><option value="">All users</option>{users.map((item) => <option key={item.id} value={item.id}>{item.username} · {item.role}</option>)}</select></label>
           <label>Time zone<select value={timeZone} onChange={(event) => setTimeZone(event.target.value)}><option value="America/New_York">Eastern Time</option><option value="UTC">UTC</option></select></label>
           <button className="ghost" onClick={resetFilters}>Reset Filters</button>
-        </section>
-        <div className="admin-coverage">Times are displayed in <strong>{timeZone}</strong>. Reporting history begins when the immutable event ledger was deployed; earlier session-creation data may be partial.</div>
+        </section>}
+        {tab !== "users" && <div className="admin-coverage">Times are displayed in <strong>{timeZone}</strong>. Reporting history begins when the immutable event ledger was deployed; earlier session-creation data may be partial.</div>}
+        {accountNotice && <div className="notice" role="status">{accountNotice}</div>}
         {error && <div className="error" role="alert">{error}</div>}
-        {loading ? <div className="admin-loading">Loading report…</div> : tab === "overview" ? <>
+        {loading ? <div className="admin-loading">Loading {tab === "users" ? "users" : "report"}…</div> : tab === "users" ? <section className="admin-report-card"><div className="account-guidance"><strong>Temporary-password workflow</strong><span>New users must replace their temporary password the first time they sign in. Communicate temporary passwords through a separate secure channel.</span></div><div className="admin-table-wrap"><table className="admin-table"><thead><tr><th>Username</th><th>Email</th><th>Role</th><th>Status</th><th>Created</th><th>Action</th></tr></thead><tbody>{accounts.map((account) => <tr key={account.username}><td>{account.username}</td><td>{account.email}</td><td>{label(account.role)}</td><td>{account.enabled ? (account.status === "FORCE_CHANGE_PASSWORD" ? "Temporary password" : label(account.status.toLowerCase())) : "Disabled"}</td><td>{account.createdAt ? new Date(account.createdAt).toLocaleString() : "—"}</td><td><button className="danger-button" disabled={account.username === username || deletingUsername === account.username} title={account.username === username ? "The signed-in account cannot delete itself" : "Delete user"} onClick={() => void deleteAccount(account)}>{deletingUsername === account.username ? "Deleting…" : "Delete"}</button></td></tr>)}</tbody></table>{!accounts.length && <p className="admin-empty">No managed users were found.</p>}</div></section> : tab === "overview" ? <>
           <section className="metric-grid">
             <article><span>Active users</span><strong>{formatNumber(summary.active_users)}</strong></article>
             <article><span>Sessions created</span><strong>{formatNumber(summary.sessions_created)}</strong></article>
@@ -265,5 +310,12 @@ export function AdminPortal({ username, onBack, onSignOut }: { username: string;
       </main>
     </div>
     {selectedUser && <div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="admin-user-title"><h2 id="admin-user-title">User summary</h2><DataTable rows={[selectedUser]} /><div className="dialog-actions"><button className="primary" onClick={() => setSelectedUser(null)}>Close</button></div></section></div>}
+    {createUserOpen && <CreateManagedUserDialog onCancel={() => setCreateUserOpen(false)} onCreate={createAccount} />}
   </div>;
+}
+
+function CreateManagedUserDialog({ onCancel, onCreate }: { onCancel: () => void; onCreate: (input: { username: string; email: string; temporaryPassword: string; role: ManagedAccount["role"] }) => Promise<void> }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  return <div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="create-managed-user-title"><h2 id="create-managed-user-title">Create User</h2><p>The user will be required to choose a permanent password at first sign-in.</p><form onSubmit={(event) => { event.preventDefault(); setSaving(true); setError(""); const data = new FormData(event.currentTarget); const temporaryPassword = String(data.get("temporaryPassword") ?? ""); const confirmation = String(data.get("confirmation") ?? ""); if (temporaryPassword !== confirmation) { setError("The temporary passwords do not match."); setSaving(false); return; } void onCreate({ username: String(data.get("username") ?? ""), email: String(data.get("email") ?? ""), temporaryPassword, role: String(data.get("role") ?? "user") as ManagedAccount["role"] }).catch((reason) => setError((reason as Error).message)).finally(() => setSaving(false)); }}><label>Email<input name="email" type="email" autoComplete="off" required autoFocus /></label><label>Username<input name="username" pattern="[a-z][a-z0-9_-]{2,31}" autoComplete="off" required /></label><label>Role<select name="role" defaultValue="user"><option value="user">User</option><option value="expert">Expert reviewer</option><option value="admin">Administrator</option></select></label><label>Temporary Password<input name="temporaryPassword" type="password" autoComplete="new-password" minLength={12} required /></label><label>Confirm Temporary Password<input name="confirmation" type="password" autoComplete="new-password" minLength={12} required /></label><p className="password-rules">Use at least 12 characters, including uppercase, lowercase, number, and symbol.</p>{error && <div className="error" role="alert">{error}</div>}<div className="dialog-actions"><button type="button" className="ghost" onClick={onCancel} disabled={saving}>Cancel</button><button className="primary" disabled={saving}>{saving ? "Creating…" : "Create User"}</button></div></form></section></div>;
 }

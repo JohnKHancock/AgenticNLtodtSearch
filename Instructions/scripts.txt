@@ -1,0 +1,16 @@
+(#Yavin4_Four)
+
+$User1_abcdefg
+
+$User1_hijklmn
+
+
+.\Instructions\AWS-Start-Application.ps1 `
+  -AccountId "886436938790" `
+  -StateBucket "<globally-unique-bucket-name>" `
+  -BudgetEmail "hancockjohnk@johnkhancockai.net"
+  
+  
+  .\Instructions\AWS-Teardown-Application.ps1 `
+    -AccountId "886436938790" `
+  -StateBucket "<same-bucket-name>"

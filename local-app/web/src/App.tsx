@@ -252,15 +252,25 @@ export function App() {
   );
 }
 
-type AuthMode = "login" | "register" | "forgot-username" | "forgot-password" | "reset-password" | "help";
+type AuthMode = "login" | "register" | "forgot-username" | "forgot-password" | "reset-password" | "new-password" | "help";
+
+function isManagedPasswordValid(password: string) {
+  return password.length >= 12
+    && /[A-Z]/.test(password)
+    && /[a-z]/.test(password)
+    && /[0-9]/.test(password)
+    && /[^A-Za-z0-9]/.test(password);
+}
 
 function Welcome({ onAuthenticated }: { onAuthenticated: (user: User, token: string, persistent: boolean) => void }) {
   const accountRecoveryEnabled = false;
+  const managedAccounts = import.meta.env.VITE_AUTH_MODE === "cognito";
   const resetToken = new URLSearchParams(window.location.search).get("resetToken");
   const [mode, setMode] = useState<AuthMode>(accountRecoveryEnabled && resetToken ? "reset-password" : "login");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [challenge, setChallenge] = useState({ username: "", session: "", persistent: false });
   const changeMode = (next: AuthMode) => { setError(""); setNotice(""); setMode(next); };
 
   const submitLogin = async (event: FormEvent<HTMLFormElement>) => {
@@ -269,11 +279,43 @@ function Welcome({ onAuthenticated }: { onAuthenticated: (user: User, token: str
     const data = new FormData(event.currentTarget);
     const persistent = data.get("keepLoggedIn") === "on";
     try {
-      const result = await request<{ user: User; token: string }>("/auth/login", {
+      const result = await request<{ user?: User; token?: string; challenge?: string; challengeSession?: string; username?: string }>("/auth/login", {
         method: "POST",
         body: JSON.stringify({ identifier: data.get("identifier"), password: data.get("password"), keepLoggedIn: persistent }),
       }, false);
-      onAuthenticated(result.user, result.token, persistent);
+      if (result.challenge === "NEW_PASSWORD_REQUIRED") {
+        setChallenge({ username: result.username ?? String(data.get("identifier")), session: result.challengeSession ?? "", persistent });
+        changeMode("new-password");
+      } else if (result.user && result.token) {
+        onAuthenticated(result.user, result.token, persistent);
+      } else {
+        throw new Error("Sign-in did not return a usable session");
+      }
+    } catch (reason) { setError((reason as Error).message); }
+  };
+
+  const submitNewPassword = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    const data = new FormData(event.currentTarget);
+    const password = String(data.get("password") ?? "");
+    const confirmation = String(data.get("confirmPassword") ?? "");
+    if (!isManagedPasswordValid(password) || password !== confirmation) {
+      setError("Use at least 12 characters with an uppercase letter, lowercase letter, number, and symbol. Both entries must match.");
+      return;
+    }
+    try {
+      const result = await request<{ user: User; token: string }>("/auth/new-password", {
+        method: "POST",
+        body: JSON.stringify({
+          username: challenge.username,
+          challengeSession: challenge.session,
+          newPassword: password,
+          confirmPassword: confirmation,
+          keepLoggedIn: challenge.persistent,
+        }),
+      }, false);
+      onAuthenticated(result.user, result.token, challenge.persistent);
     } catch (reason) { setError((reason as Error).message); }
   };
 
@@ -329,8 +371,9 @@ function Welcome({ onAuthenticated }: { onAuthenticated: (user: User, token: str
         <footer className="landing-footer"><a href="https://jkhancockai.net">jkhancockai.net</a><span>Contact:</span><a href="mailto:hancockjohnk@hancockai.net">hancockjohnk@hancockai.net</a><span>or</span><a href="mailto:jkhancock@gmail.com">jkhancock@gmail.com</a></footer>
       </section>
       <section className="auth-panel"><div className="auth-card"><div className="auth-logo">NLtodtSearch</div>
-        {mode === "login" && <><h2>Please sign in</h2><p className="auth-intro">New to NLtodtSearch? <button className="text-link" onClick={() => changeMode("register")}>Create an Account</button></p><form onSubmit={submitLogin}><label>Username or Email<input name="identifier" autoComplete="username" required autoFocus /></label><label>Password<span className="password-field"><input name="password" type={showPassword ? "text" : "password"} autoComplete="current-password" minLength={12} required/><button type="button" className="show-password" onClick={() => setShowPassword(!showPassword)}>{showPassword ? "Hide" : "Show"}</button></span></label><label className="check-row"><input name="keepLoggedIn" type="checkbox"/>Keep me logged in</label>{notice && <div className="notice">{notice}</div>}{error && <div className="error">{error}</div>}<button className="primary auth-submit" type="submit">Sign in</button></form>{accountRecoveryEnabled && <nav className="auth-links"><button onClick={() => changeMode("forgot-username")}>Forgot username</button><button onClick={() => changeMode("forgot-password")}>Forgot password</button><button onClick={() => changeMode("help")}>Can&apos;t log in</button></nav>}</>}
-        {mode === "register" && <><h2>Create an Account</h2><p className="auth-intro">Already have an account? <button className="text-link" onClick={() => changeMode("login")}>Sign in</button></p><form onSubmit={submitRegistration}><label>Email<input name="email" type="email" autoComplete="email" required autoFocus/></label><label>Username<input name="username" autoComplete="username" pattern="[a-z][a-z0-9_-]{2,31}" required/></label><label>Password<input name="password" type="password" autoComplete="new-password" minLength={12} required/></label><label>Confirm Password<input name="confirmPassword" type="password" autoComplete="new-password" minLength={12} required/></label><p className="password-rules">Use at least 12 characters. Usernames begin with a lowercase letter and may contain numbers, underscores, and hyphens.</p>{error && <div className="error">{error}</div>}<button className="primary auth-submit" type="submit">Create account</button></form></>}
+        {mode === "login" && <><h2>Please sign in</h2><p className="auth-intro">{managedAccounts ? "Pilot accounts are created by the administrator." : <>New to NLtodtSearch? <button className="text-link" onClick={() => changeMode("register")}>Create an Account</button></>}</p><form onSubmit={submitLogin}><label>Username or Email<input name="identifier" autoComplete="username" required autoFocus /></label><label>Password<span className="password-field"><input name="password" type={showPassword ? "text" : "password"} autoComplete="current-password" minLength={12} required/><button type="button" className="show-password" onClick={() => setShowPassword(!showPassword)}>{showPassword ? "Hide" : "Show"}</button></span></label><label className="check-row"><input name="keepLoggedIn" type="checkbox"/>Keep me logged in</label>{notice && <div className="notice">{notice}</div>}{error && <div className="error">{error}</div>}<button className="primary auth-submit" type="submit">Sign in</button></form>{accountRecoveryEnabled && <nav className="auth-links"><button onClick={() => changeMode("forgot-username")}>Forgot username</button><button onClick={() => changeMode("forgot-password")}>Forgot password</button><button onClick={() => changeMode("help")}>Can&apos;t log in</button></nav>}</>}
+        {mode === "register" && !managedAccounts && <><h2>Create an Account</h2><p className="auth-intro">Already have an account? <button className="text-link" onClick={() => changeMode("login")}>Sign in</button></p><form onSubmit={submitRegistration}><label>Email<input name="email" type="email" autoComplete="email" required autoFocus/></label><label>Username<input name="username" autoComplete="username" pattern="[a-z][a-z0-9_-]{2,31}" required/></label><label>Password<input name="password" type="password" autoComplete="new-password" minLength={12} required/></label><label>Confirm Password<input name="confirmPassword" type="password" autoComplete="new-password" minLength={12} required/></label><p className="password-rules">Use at least 12 characters. Usernames begin with a lowercase letter and may contain numbers, underscores, and hyphens.</p>{error && <div className="error">{error}</div>}<button className="primary auth-submit" type="submit">Create account</button></form></>}
+        {mode === "new-password" && <><h2>Choose a permanent password</h2><p className="auth-intro">Your temporary password was accepted. Set a new password to complete sign-in.</p><form onSubmit={submitNewPassword}><label>New Password<input name="password" type="password" autoComplete="new-password" minLength={12} required autoFocus/></label><label>Confirm Password<input name="confirmPassword" type="password" autoComplete="new-password" minLength={12} required/></label><p className="password-rules">Use at least 12 characters, including an uppercase letter, lowercase letter, number, and symbol.</p>{error && <div className="error">{error}</div>}<button className="primary auth-submit">Set password and sign in</button></form></>}
         {mode === "forgot-username" && <><h2>Forgot username?</h2><p className="auth-intro">Enter the email address associated with your account.</p><form onSubmit={submitForgotUsername}><label>Email<input name="email" type="email" autoComplete="email" required autoFocus/></label>{notice && <div className="notice">{notice}{notice.includes("not in") && <> <button type="button" className="text-link" onClick={() => changeMode("register")}>Create an Account</button></>}</div>}{error && <div className="error">{error}</div>}<button className="primary auth-submit">Find username</button></form><button className="text-link back-link" onClick={() => changeMode("login")}>Back to sign in</button></>}
         {mode === "forgot-password" && <><h2>Forgot password?</h2><p className="auth-intro">Enter your account email to request a secure reset link.</p><form onSubmit={submitForgotPassword}><label>Email<input name="email" type="email" autoComplete="email" required autoFocus/></label>{notice && <div className="notice">{notice}</div>}{error && <div className="error">{error}</div>}<button className="primary auth-submit">Send reset email</button></form><button className="text-link back-link" onClick={() => changeMode("login")}>Back to sign in</button></>}
         {mode === "reset-password" && <><h2>Reset password</h2><p className="auth-intro">Choose a new password of at least 12 characters.</p><form onSubmit={submitResetPassword}><label>New Password<input name="password" type="password" autoComplete="new-password" minLength={12} required autoFocus/></label><label>Confirm Password<input name="confirmPassword" type="password" autoComplete="new-password" minLength={12} required/></label>{error && <div className="error">{error}</div>}<button className="primary auth-submit">Reset password</button></form></>}

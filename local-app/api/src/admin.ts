@@ -4,6 +4,7 @@ import { authenticate } from "./auth.js";
 import { pool } from "./db.js";
 import type { AuthenticatedRequest } from "./types.js";
 import { isAdministrator } from "./permissions.js";
+import { cognitoEnabled, createManagedCognitoUser, deleteManagedCognitoUser, listManagedCognitoUsers } from "./aws.js";
 
 type Bucket = "hour" | "day" | "month" | "year";
 
@@ -104,6 +105,64 @@ function reportFilters(query: ReportQuery): Record<string, unknown> {
 }
 
 router.use(authenticate, requireAdministrator);
+
+router.get("/accounts", asyncAdmin(async (_req, res) => {
+  if (!cognitoEnabled) {
+    res.status(409).json({ error: "Managed user administration is available only in the AWS deployment" });
+    return;
+  }
+  res.json({ users: await listManagedCognitoUsers() });
+}));
+
+router.post("/accounts", asyncAdmin(async (req, res) => {
+  if (!cognitoEnabled) {
+    res.status(409).json({ error: "Managed user administration is available only in the AWS deployment" });
+    return;
+  }
+  const username = typeof req.body?.username === "string" ? req.body.username.trim().toLowerCase() : "";
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const temporaryPassword = typeof req.body?.temporaryPassword === "string" ? req.body.temporaryPassword : "";
+  const role = (["user", "expert", "admin"].includes(String(req.body?.role)) ? req.body.role : "user") as "user" | "expert" | "admin";
+  const validPassword = temporaryPassword.length >= 12 && /[A-Z]/.test(temporaryPassword) && /[a-z]/.test(temporaryPassword)
+    && /[0-9]/.test(temporaryPassword) && /[^A-Za-z0-9]/.test(temporaryPassword);
+  if (!/^[a-z][a-z0-9_-]{2,31}$/.test(username) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !validPassword) {
+    res.status(400).json({ error: "Enter a valid email and username and a temporary password with at least 12 characters, uppercase, lowercase, number, and symbol" });
+    return;
+  }
+  try {
+    const user = await createManagedCognitoUser({ username, email, temporaryPassword, role });
+    res.status(201).json({ user });
+  } catch (error) {
+    const failure = error as { name?: string };
+    if (failure.name === "UsernameExistsException" || failure.name === "AliasExistsException") {
+      res.status(409).json({ error: "That username or email address is already assigned" });
+      return;
+    }
+    throw error;
+  }
+}));
+
+router.delete("/accounts/:username", asyncAdmin(async (req, res) => {
+  if (!cognitoEnabled) {
+    res.status(409).json({ error: "Managed user administration is available only in the AWS deployment" });
+    return;
+  }
+  const username = req.params.username.trim().toLowerCase();
+  if (!/^[a-z][a-z0-9_-]{2,31}$/.test(username)) {
+    res.status(400).json({ error: "Invalid username" });
+    return;
+  }
+  if (username === req.user!.username.toLowerCase()) {
+    res.status(400).json({ error: "You cannot delete the account currently being used" });
+    return;
+  }
+  await deleteManagedCognitoUser(username);
+  await pool.query(
+    "DELETE FROM app.auth_sessions WHERE user_id IN (SELECT id FROM app.users WHERE username = $1)",
+    [username],
+  );
+  res.status(204).end();
+}));
 
 router.get("/summary", asyncAdmin(async (req, res) => {
   const query = parseReportQuery(req);

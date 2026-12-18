@@ -206,6 +206,10 @@ input, select { border: 1px solid #aaa697; background: #fffdf8; padding: 10px; m
 .admin-table th button { padding: 0; border: 0; background: transparent; color: inherit; font-weight: 800; }
 .admin-table td { padding: 9px 10px; border-bottom: 1px solid #e2dccf; color: #35473f; vertical-align: top; }
 .admin-table tbody tr:nth-child(even) { background: #f7f3ea; }
+.danger-button { padding: 6px 10px; border: 1px solid #a6483e; border-radius: 4px; background: white; color: #8a2e25; font-weight: 750; }
+.danger-button:hover:not(:disabled) { background: #f8e5e1; }
+.danger-button:disabled { opacity: .45; cursor: not-allowed; }
+.account-guidance { display: flex; gap: 10px; flex-direction: column; margin-bottom: 18px; padding: 14px 16px; border-left: 4px solid #d5a849; background: #f7f3ea; color: #35473f; }
 .admin-empty { margin: 0; padding: 22px; background: #f7f3ea; color: #6b746f; text-align: center; }
 .admin-pagination { padding-top: 12px; display: flex; align-items: center; justify-content: flex-end; gap: 10px; color: #59665f; font-size: .74rem; }
 .admin-bars { display: grid; gap: 7px; margin: 0 0 18px; padding: 12px; background: #f5f1e7; }

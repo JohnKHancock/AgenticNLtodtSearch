@@ -5,6 +5,9 @@ __pycache__/
 .env
 .vscode/
 node_modules/
+.npm-cache/
+local-app/**/.npm-cache/
+.docker-validation/
 dist/
 .pytest_cache/
 .coverage
@@ -13,4 +16,13 @@ local-app/**/.env.local
 local-app/postgres-data/
 local-app/**/.npm-cache/
 *.tsbuildinfo
+**/.terraform/
+.terraform-tmp/
+**/.terraform-tmp/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
 images/*
+infrastructure/*
+

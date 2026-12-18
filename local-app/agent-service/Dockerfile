@@ -13,11 +13,12 @@ RUN apt-get update \
 
 RUN addgroup --system app && adduser --system --ingroup app app
 
-COPY requirements.txt .
+COPY agent-service/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
-COPY tests ./tests
+COPY agent-service/app ./app
+COPY agent-service/tests ./tests
+COPY database ./database
 RUN pytest -q tests
 
 USER app

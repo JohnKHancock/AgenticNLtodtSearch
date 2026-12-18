@@ -22,7 +22,7 @@ def health() -> dict[str, str]:
 
 @app.get("/ready")
 def ready() -> dict[str, str]:
-    if not os.getenv("DATABASE_URL"):
+    if not os.getenv("DATABASE_URL") and not os.getenv("DB_HOST"):
         raise HTTPException(status_code=503, detail="Database is not configured")
     return {"status": "ready", "mode": os.getenv("MODEL_MODE", "deterministic")}
 

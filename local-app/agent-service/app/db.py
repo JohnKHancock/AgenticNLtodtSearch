@@ -7,8 +7,21 @@ import psycopg
 from .models import AgentRequest, AgentResponse
 
 
+def connect():
+    if os.getenv("DATABASE_URL"):
+        return psycopg.connect(os.environ["DATABASE_URL"])
+    return psycopg.connect(
+        host=os.environ["DB_HOST"],
+        port=int(os.getenv("DB_PORT", "5432")),
+        dbname=os.getenv("DB_NAME", "nltodtsearch"),
+        user=os.environ["DB_USER"],
+        password=os.environ["DB_PASSWORD"],
+        sslmode="require" if os.getenv("DB_SSL") == "true" else "prefer",
+    )
+
+
 def record_started(request: AgentRequest) -> None:
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    with connect() as conn:
         conn.execute(
             """
             INSERT INTO agent.runs (id, session_id, user_id, objective, strategy, status, attempt_count)
@@ -19,7 +32,7 @@ def record_started(request: AgentRequest) -> None:
 
 
 def record_completed(response: AgentResponse) -> None:
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    with connect() as conn:
         conn.execute(
             """
             UPDATE agent.runs
@@ -36,7 +49,7 @@ def record_completed(response: AgentResponse) -> None:
 
 
 def record_failed(run_id: str, error: str) -> None:
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    with connect() as conn:
         conn.execute(
             """
             UPDATE agent.runs SET status = 'failed', error = %s, completed_at = %s WHERE id = %s::uuid
